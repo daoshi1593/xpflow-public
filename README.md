@@ -95,6 +95,11 @@ For a real project, point the watch at your checkpoint directory, replace both c
 - Run `python3 xpflow.py cancel /absolute/path/to/attempt` to request termination of the job's process group and suppress automatic retry for the attempt. Recovery verifies Linux boot ID and process start time before terminating a recorded orphan. An unidentified process holding the worker lock can keep a card reserved until it exits.
 - Repeat `--depends-on /absolute/attempt` to require successful prerequisites. Dependencies refer to exact attempts. A failed, cancelled or blocked prerequisite blocks its dependents.
 
+Run `python3 xpflow.py explain /absolute/path/to/attempt` to see a queued attempt's most
+recent scheduler decision and queue age. Reasons include a pending dependency, no ready GPU
+in its pool, paused evaluations, insufficient free space, and the evaluation concurrency cap.
+The command also reports the recorded reason for terminal failures.
+
 ## Evaluation options
 
 ```bash
@@ -108,8 +113,34 @@ python3 xpflow.py submit --name regression --kind eval --cwd "$PWD" \
 
 - **Phase handoff.** The optional CPU command starts after the GPU command exits successfully. XPFlow releases the GPU between phases. The GPU command must finish its GPU child work before exiting. Both commands share a log and count as one evaluation. XPFlow exports `CUDA_VISIBLE_DEVICES`, `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `XPFLOW_GPU`, `XPFLOW_ATTEMPT` and `XPFLOW_PHASE`. The CPU phase receives empty `CUDA_VISIBLE_DEVICES` and must avoid GPU work. In argv, `{attempt}` expands to the current attempt path, including on retry.
 - **Reports and quality gates.** Write a numeric metrics object to `$XPFLOW_ATTEMPT/report.json`. Gates apply inclusive `min` or `max` bounds. Missing or nonfinite metrics fail the gate and block dependents. Evaluation results that fail a gate can still appear in the leaderboard.
-- **Leaderboard and retention.** For `--series NAME`, provide nonnegative finite `strict_success` and `mean_error`. The leaderboard ranks strict success descending, then mean error ascending. Use a separate series for each evaluation protocol and unit convention. With explicit `--retain-series-best`, the background sweep keeps raw files for the strict-success and mean-error winners. Only disposable output belongs in an opted-in attempt's `artifacts/` directory. For each nonwinner the worker writes its request, report and artifact inventory to `rebuild.json` before removing that directory. Rebuilding requires the original inputs.
+- **Leaderboard and retention.** By default, for `--series NAME`, provide nonnegative finite `strict_success` and `mean_error`. The leaderboard ranks strict success descending, then mean error ascending. Use a separate series for each evaluation protocol and unit convention. With explicit `--retain-series-best`, the background sweep keeps raw files for the strict-success and mean-error winners. Only disposable output belongs in an opted-in attempt's `artifacts/` directory. For each nonwinner the worker writes its request, report and artifact inventory to `rebuild.json` before removing that directory. Rebuilding requires the original inputs.
 - **Checkpoint discovery.** Watches enqueue each watch/content pair once across restarts. XPFlow waits at least ten seconds after file modification and checks the discovered content hash again before running. Publish completed files by atomic rename. Changing a watch creates a new watch identity.
+
+### Ranking metrics by series
+
+Configure `series_rankings` in `config.json`. Each rule lists metrics in priority order and uses
+`min` or `max` for the direction. For example:
+
+```json
+{
+  "series_rankings": {
+    "service-benchmark": {
+      "sort": [["p95_latency_ms", "min"], ["accuracy", "max"]],
+      "retain_best_by": [["accuracy", "max"], ["p95_latency_ms", "min"]]
+    }
+  }
+}
+```
+
+Evaluations in this series only need the sort metrics as finite numbers in `report.json`.
+Ties use the attempt path for deterministic ordering. Custom series are grouped separately
+after the legacy leaderboard rows. Unconfigured series retain the original strict-success and
+mean-error rules and JSON fields.
+
+Opted-in artifact retention keeps the first-ranked result and, if `retain_best_by` is set, its
+best candidate with all of those metrics present. Unranked attempts are left alone. Ranking rules
+apply to existing reports as well as new ones. Previously reclaimed artifacts still need to be
+rebuilt if a new rule selects them.
 
 ## Configuration
 
@@ -125,6 +156,7 @@ Put `config.json` under `XPFLOW_HOME`. The scheduler rereads it every poll. Work
 | `eval_gpus`, `eval_fallback` | [], true | Evaluation-preferred physical GPU indices excluded from training, and whether evaluations can fall back to other cards |
 | `pause_evaluations`, `min_free_bytes` | false, 0 | Pause new evaluations or require free space on the queue filesystem |
 | `checkpoint_watches` | [] | Automatic checkpoint evaluation rules |
+| `series_rankings` | {} | Ranking and optional alternate retention order by series |
 
 ### GPU admission and runtime red lines
 
@@ -132,7 +164,11 @@ Admission checks two readings from `nvidia-smi` for each physical GPU: reported 
 
 Once the GPU phase starts, **either** reading at or above its `stop_*` threshold trips the red line. With the defaults, a utilization reading of 78% or a memory reading of 80% is enough. A missing or invalid GPU sample also stops the GPU phase. The worker sends SIGTERM to its job's process group, waits three seconds, then escalates to SIGKILL if the group is still present. A failed attempt may retry under `max_retries`. Use `--max-retries 0` to keep a failed job from automatically running again.
 
-The red line applies to the **whole card**, including the assigned job's own load and any external GPU activity. Thresholds are integers from 1 to 100, with an inclusive stop comparison, so even `stop_util: 100` trips on a 100% reading. Both checks are active. Changes to red lines apply to workers started after the change.
+The red line applies to the **whole card**, including the assigned job's own load and any external GPU activity. Thresholds are integers from 1 to 100, with an inclusive stop comparison, so even `stop_util: 100` trips on a 100% reading.
+Both checks are active by default. Set `stop_util` to `null` to disable the utilization check for new jobs. Individual submissions can override either limit with `--stop-util PERCENT|off`
+and `--stop-memory PERCENT`. A checkpoint watch can set `stop_util` and `stop_memory` in its
+JSON. GPU admission, the memory red line and GPU sample validation still apply with utilization
+checking disabled. A per-job override applies to retries and takes precedence over queue defaults.
 
 ### Put training and inference on separate GPUs
 

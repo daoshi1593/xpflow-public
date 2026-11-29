@@ -195,6 +195,75 @@ class QueueTests(unittest.TestCase):
             for key in ("strict", "mean", "unmanaged"):
                 self.assertTrue((jobs[key] / "artifacts" / "trace").is_file())
 
+    @unittest.skipUnless(sys.platform == "linux", "POSIX file locks")
+    def test_custom_ranking_and_retention(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            rules = {"latency": {"sort": [["p95_ms", "min"], ["reward", "max"]],
+                                 "retain_best_by": [["reward", "max"]]}}
+            xpflow.save(root / "config.json", {"series_rankings": rules})
+            for name, report in (
+                ("winner", {"p95_ms": 10, "reward": -1}),
+                ("alternate", {"p95_ms": 20, "reward": 2}),
+                ("loser", {"p95_ms": 10, "reward": -2}),
+                ("unranked", {"reward": 3}),
+            ):
+                job = self.queue_job(root, name, series="latency", retain_series_best=True)
+                (job / "artifacts").mkdir()
+                xpflow.save(job / "report.json", report)
+                xpflow.finish(job, 0)
+            legacy = self.queue_job(root, "legacy", series="legacy")
+            xpflow.save(legacy / "report.json", {"strict_success": 3, "mean_error": 0.5})
+            xpflow.finish(legacy, 0)
+            rows = xpflow.ranked(root)
+            self.assertEqual([row["name"] for row in rows], ["legacy", "winner", "loser", "alternate"])
+            self.assertEqual(rows[0]["strict_success"], 3)
+            xpflow.retain_artifacts(rows, xpflow.settings(root)["series_rankings"])
+            self.assertFalse((root / "xpflow/loser/artifacts").exists())
+            for name in ("winner", "alternate", "unranked"):
+                self.assertTrue((root / "xpflow" / name / "artifacts").is_dir())
+
+    def test_invalid_ranking_config_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for sort in ([], [["p95", "ascending"]], [["p95", "min"], ["p95", "max"]]):
+                with self.subTest(sort=sort):
+                    xpflow.save(root / "config.json", {"series_rankings": {"demo": {"sort": sort}}})
+                    with self.assertRaises(ValueError):
+                        xpflow.settings(root)
+
+    @unittest.skipUnless(sys.platform == "linux", "POSIX file locks")
+    def test_job_can_disable_util_guard_without_disabling_memory_guard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, used, expected in (("allow", 10, "complete"), ("stop", 80, "failed")):
+                job = root / "xpflow" / name
+                job.mkdir(parents=True)
+                xpflow.enqueue(job, name, "train", [sys.executable, "-c", "import time; time.sleep(.15)"],
+                               root, stop_util=None, stop_memory=80)
+                with patch.object(xpflow, "idle", return_value={0}), \
+                     patch.object(xpflow, "gpu_samples", return_value=[(0, 100, used, 100)]):
+                    xpflow.worker(job, 0)
+                self.assertEqual(xpflow.state(job), expected)
+            self.assertEqual((root / "xpflow/stop/failure").read_text().strip(), "gpu_red_line")
+
+    @unittest.skipUnless(sys.platform == "linux", "POSIX file locks")
+    def test_explain_records_dispatch_decisions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            parent = self.queue_job(root, "parent", "train")
+            child = self.queue_job(root, "child", depends_on=[str(parent)])
+            eval_job = self.queue_job(root, "eval")
+            xpflow.dispatch(root, set(), {}, {}, lambda job, _: "insufficient_disk_space"
+                            if job == eval_job else True, lambda *_: None, on_wait=xpflow.record_wait)
+            for job, reason in ((parent, "no_gpu_ready_in_pool"), (child, "dependency_pending"),
+                                (eval_job, "insufficient_disk_space")):
+                report = xpflow.explain(job, xpflow.DEFAULTS)
+                self.assertEqual(report["reason"], reason)
+                self.assertGreaterEqual(report["queued_seconds"], 0)
+            xpflow.finish(parent, 1, "exit_1")
+            self.assertEqual(xpflow.explain(parent, xpflow.DEFAULTS)["reason"], "exit_1")
+
     @unittest.skipUnless(sys.platform == "linux", "Linux scheduler integration")
     def test_live_scheduler_reuses_gpu_before_cpu_phase_ends(self):
         with tempfile.TemporaryDirectory() as folder:
