@@ -24,7 +24,8 @@ class QueueTests(unittest.TestCase):
             xpflow.enqueue(job, "demo", "train", ["echo", "hi"], root)
             self.assertEqual(xpflow.load(job / "xpflow.json")["args"], ["echo", "hi"])
             self.assertEqual(xpflow.state(job), "queued")
-            self.assertLess(xpflow.queue_order("train", 99), xpflow.queue_order("eval", 1))
+            self.assertLess(xpflow.request_order({"kind": "train", "submitted_ns": 99}),
+                            xpflow.request_order({"kind": "eval", "submitted_ns": 1}))
             xpflow.put(job / "exit", "0")
             self.assertEqual(xpflow.state(job), "complete")
 
@@ -263,6 +264,105 @@ class QueueTests(unittest.TestCase):
                 self.assertGreaterEqual(report["queued_seconds"], 0)
             xpflow.finish(parent, 1, "exit_1")
             self.assertEqual(xpflow.explain(parent, xpflow.DEFAULTS)["reason"], "exit_1")
+
+    @unittest.skipUnless(sys.platform == "linux", "POSIX file locks")
+    def test_queue_update_and_listing_cli(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            train = self.queue_job(root, "train", "train")
+            eval_job = self.queue_job(root, "eval", priority=50, source="submit")
+            env = dict(os.environ, XPFLOW_HOME=folder, PYTHONDONTWRITEBYTECODE="1")
+
+            def cli(*args):
+                process = subprocess.run([sys.executable, xpflow.__file__, *map(str, args)],
+                                         env=env, check=True, capture_output=True, text=True)
+                return [json.loads(line) for line in process.stdout.splitlines()]
+
+            self.assertEqual([row["name"] for row in cli("queue")], ["eval", "train"])
+            held, = cli("queue", "update", eval_job, "--hold")
+            self.assertEqual(held["reason"], "held")
+            running_order, held_row = cli("queue", "list")
+            self.assertEqual(running_order["position"], 1)
+            self.assertNotIn("position", held_row)
+            updated, = cli("queue", "update", eval_job, "--release", "--priority", "auto")
+            self.assertEqual((updated["priority_mode"], updated["effective_priority"]), ("auto", 10))
+            self.assertEqual([row["name"] for row in cli("queue")], ["train", "eval"])
+            cli("queue", "update", eval_job, "--priority", 80)
+            self.assertEqual([row["name"] for row in cli("queue")], ["eval", "train"])
+            xpflow.finish(train, 0)
+            self.assertEqual([row["name"] for row in cli("queue", "list", "--all")], ["eval", "train"])
+            with self.assertRaisesRegex(ValueError, "queued attempt"):
+                xpflow.update_queue_entry(root, train, {"priority": 90}, xpflow.DEFAULTS)
+
+    @unittest.skipUnless(sys.platform == "linux", "POSIX file locks")
+    def test_dispatch_respects_manual_priority_and_hold(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.queue_job(root, "train", "train")
+            eval_job = self.queue_job(root, "eval", priority=60)
+            held = self.queue_job(root, "held", "train", priority=100)
+            xpflow.update_queue_entry(root, held, {"held": True}, xpflow.DEFAULTS)
+            children = {}
+            with patch.object(xpflow.subprocess, "Popen"):
+                xpflow.dispatch(root, {0}, children, {}, lambda *_: True, lambda *_: None)
+            self.assertEqual(list(children), [eval_job])
+
+    @unittest.skipUnless(sys.platform == "linux", "POSIX file locks")
+    def test_worker_rejects_stale_dispatch_and_held_jobs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            attempt = self.queue_job(root, "train", "train")
+            xpflow.update_queue_entry(root, attempt, {"priority": 60}, xpflow.DEFAULTS)
+            with patch.object(xpflow, "idle") as idle:
+                xpflow.worker(attempt, 0, "")
+                xpflow.update_queue_entry(root, attempt, {"held": True}, xpflow.DEFAULTS)
+                xpflow.worker(attempt, 0, xpflow.queue_control(attempt)["revision"])
+            idle.assert_not_called()
+            self.assertEqual(xpflow.state(attempt), "queued")
+
+    @unittest.skipUnless(sys.platform == "linux", "POSIX file locks")
+    def test_retry_inherits_override_and_resets_queue_age(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            job = self.queue_job(root, "new", "train", priority=70)
+            xpflow.update_queue_entry(root, job, {"priority": None, "held": True}, xpflow.DEFAULTS)
+            original = xpflow.load(job / "xpflow.json")
+            retry = xpflow.retry_attempt(job, original)
+            request = xpflow.load(retry / "xpflow.json")
+            self.assertNotIn("priority", request)
+            self.assertEqual(xpflow.job_class(request), "train_retry")
+            self.assertEqual(xpflow.queue_control(retry), {})
+            self.assertGreater(request["submitted_ns"], original["submitted_ns"])
+
+    def test_priority_aging_beats_newer_jobs_and_preserves_manual_priority(self):
+        second = 1_000_000_000
+        cfg = {**xpflow.DEFAULTS, "aging_seconds": 10}
+        old = {"kind": "eval", "submitted_ns": 0}
+        fresh = {"kind": "train", "submitted_ns": 400 * second}
+        self.assertLess(xpflow.request_order(old, {}, cfg, 400 * second),
+                        xpflow.request_order(fresh, {}, cfg, 400 * second))
+        self.assertEqual(xpflow.priority_details(old, {"priority": 10}, cfg, 900 * second)["effective_priority"], 10)
+        self.assertEqual(xpflow.priority_details(old, {}, cfg, 1000 * second)["effective_priority"], 100)
+
+    def test_watch_priority_does_not_rescan_existing_checkpoint(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            checkpoint = root / "old.ckpt"
+            checkpoint.write_text("old")
+            os.utime(checkpoint, (100, 100))
+            watch = {"name": "watch", "cwd": str(root), "glob": "*.ckpt",
+                     "argv": ["echo", "{checkpoint}"], "priority": 55}
+            xpflow.discover_checkpoints(root, [watch])
+            xpflow.discover_checkpoints(root, [{**watch, "priority": 77}])
+            old, = xpflow.requests(root)
+            request = xpflow.load(old)
+            self.assertEqual(request["source"], "watch")
+            self.assertEqual(request["priority"], 55)
+            newer = root / "new.ckpt"
+            newer.write_text("new")
+            os.utime(newer, (101, 101))
+            xpflow.discover_checkpoints(root, [{**watch, "priority": 77}])
+            self.assertEqual(sorted(xpflow.load(path)["priority"] for path in xpflow.requests(root)), [55, 77])
 
     @unittest.skipUnless(sys.platform == "linux", "Linux scheduler integration")
     def test_live_scheduler_reuses_gpu_before_cpu_phase_ends(self):

@@ -89,7 +89,7 @@ For a real project, point the watch at your checkpoint directory, replace both c
 
 ## Scheduling and recovery
 
-- Training precedes evaluation. New training submissions precede training retries, with FIFO within each class. Evaluations with `--checkpoint /absolute/file` prioritize newer checkpoint modification times. Evaluations without checkpoint metadata run FIFO.
+- Pending jobs share a configurable priority model. The default puts fresh training first, then training retries, checkpoint evaluations, and other evaluations. Checkpoint evaluations at equal priority use newest checkpoint first.
 - XPFlow stops a GPU phase at either runtime threshold or if GPU sampling fails. The measurements cover the whole card. Other activity and the job's own computation can trip the guard.
 - Failed attempts retry up to the configured limit. Override it with `--max-retries N`, including zero. Run `python3 xpflow.py retry /absolute/path/to/ended-attempt` to retry manually. Repeated retry requests for one predecessor reuse its successor. A manual retry starts a fresh allowance when it creates a successor. The command handles any model checkpoint resumption.
 - Run `python3 xpflow.py cancel /absolute/path/to/attempt` to request termination of the job's process group and suppress automatic retry for the attempt. Recovery verifies Linux boot ID and process start time before terminating a recorded orphan. An unidentified process holding the worker lock can keep a card reserved until it exits.
@@ -99,6 +99,11 @@ Run `python3 xpflow.py explain /absolute/path/to/attempt` to see a queued attemp
 recent scheduler decision and queue age. Reasons include a pending dependency, no ready GPU
 in its pool, paused evaluations, insufficient free space, and the evaluation concurrency cap.
 The command also reports the recorded reason for terminal failures.
+
+List pending jobs in dispatch order with `python3 xpflow.py queue`. Use `queue list --all`
+to include running and finished jobs. Update a pending job with `queue update ATTEMPT --priority 80`,
+`--priority auto`, `--hold`, or `--release`. Use `submit --priority 80` to set a priority on a new
+job. See [Queue policy](docs/QUEUE_POLICY.md) for the ordering rules, aging, and watch behavior.
 
 ## Evaluation options
 
@@ -156,6 +161,8 @@ Put `config.json` under `XPFLOW_HOME`. The scheduler rereads it every poll. Work
 | `eval_gpus`, `eval_fallback` | [], true | Evaluation-preferred physical GPU indices excluded from training, and whether evaluations can fall back to other cards |
 | `pause_evaluations`, `min_free_bytes` | false, 0 | Pause new evaluations or require free space on the queue filesystem |
 | `checkpoint_watches` | [] | Automatic checkpoint evaluation rules |
+| `auto_priorities` | Per-class defaults | Priority of automatic jobs by class |
+| `aging_seconds` | 0 | Seconds per automatic priority point, or 0 to disable aging |
 | `series_rankings` | {} | Ranking and optional alternate retention order by series |
 
 ### GPU admission and runtime red lines
@@ -216,7 +223,7 @@ GPU indices in `config.json` are physical `nvidia-smi` indices. If XPFlow picks 
 }
 ```
 
-The glob is relative to `cwd`. `{checkpoint}` expands to the discovered path. `after_gpu`, `series`, `retain_series_best` and `quality_gate` are optional. A watch's `quality_gate` takes the same metric bounds as `--quality-gate-json`. The leaderboard includes additional finite numeric report metrics, such as collision counts or speed summaries.
+The glob is relative to `cwd`. `{checkpoint}` expands to the discovered path. `after_gpu`, `series`, `retain_series_best` and `quality_gate` are optional. Set `priority` to an integer from 0 to 100 for new evaluations created by this watch. A watch's `quality_gate` takes the same metric bounds as `--quality-gate-json`. The leaderboard includes additional finite numeric report metrics, such as collision counts or speed summaries.
 
 ## Limits and tests
 
