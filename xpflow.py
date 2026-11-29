@@ -15,11 +15,13 @@ import time
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 BASE = Path(os.environ.get("XPFLOW_HOME", Path.home() / ".local/share/xpflow")).expanduser().resolve()
+AUTO_PRIORITIES = {"train": 40, "train_retry": 30, "watch_eval": 20,
+                   "checkpoint_eval": 20, "eval": 10}
 DEFAULTS = {
     "admit_util": 30, "admit_memory": 60, "admit_seconds": 10, "poll_seconds": 3,
     "stop_util": 78, "stop_memory": 80, "guard_seconds": 2, "observe_seconds": 60,
     "max_retries": 3, "max_evaluations": 8, "eval_gpus": [], "eval_fallback": True,
-    "pause_evaluations": False, "min_free_bytes": 0, "checkpoint_watches": [], "series_rankings": {},
+    "pause_evaluations": False, "min_free_bytes": 0, "checkpoint_watches": [], "series_rankings": {}, "auto_priorities": AUTO_PRIORITIES, "aging_seconds": 0,
 }
 DEFAULT_RANKING = {
     "sort": [["strict_success", "max"], ["mean_error", "min"]],
@@ -62,7 +64,7 @@ def settings(q):
     for key in ("poll_seconds", "guard_seconds", "max_evaluations"):
         if type(cfg[key]) is not int or cfg[key] <= 0:
             raise ValueError(f"{key} must be a positive integer")
-    for key in ("admit_seconds", "observe_seconds", "max_retries", "min_free_bytes"):
+    for key in ("admit_seconds", "observe_seconds", "max_retries", "min_free_bytes", "aging_seconds"):
         if type(cfg[key]) is not int or cfg[key] < 0:
             raise ValueError(f"{key} must be a nonnegative integer")
     for key in ("eval_fallback", "pause_evaluations"):
@@ -74,6 +76,11 @@ def settings(q):
         raise ValueError("checkpoint_watches must be a list")
     for watch in cfg["checkpoint_watches"]:
         validate_watch(watch)
+    priorities = cfg["auto_priorities"]
+    if not isinstance(priorities, dict) or priorities.keys() - AUTO_PRIORITIES.keys():
+        raise ValueError("auto_priorities must contain only documented job classes")
+    cfg["auto_priorities"] = {**AUTO_PRIORITIES, **{key: validate_priority(value)
+                                                   for key, value in priorities.items()}}
     rankings = cfg["series_rankings"]
     if not isinstance(rankings, dict) or any(not name.strip() for name in rankings):
         raise ValueError("series_rankings must map nonempty series names to ranking rules")
@@ -104,9 +111,22 @@ def validate_ranking(rule):
             seen.add(pair[0])
 
 
+def validate_priority(value):
+    if type(value) is not int or not 0 <= value <= 100:
+        raise ValueError("Priority must be an integer from 0 to 100")
+    return value
+
+
+def priority_argument(value):
+    try:
+        return None if value == "auto" else validate_priority(int(value))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Use a priority from 0 to 100 or auto") from error
+
+
 def validate_watch(watch):
     required = {"name", "cwd", "glob", "argv"}
-    optional = {"after_gpu", "series", "retain_series_best", "quality_gate", "stop_util", "stop_memory"}
+    optional = {"after_gpu", "series", "retain_series_best", "quality_gate", "stop_util", "stop_memory", "priority"}
     if not isinstance(watch, dict) or not required <= watch.keys() or watch.keys() - required - optional:
         raise ValueError("Each watch needs name, cwd, glob and argv, with optional after_gpu")
     if any(not isinstance(watch[k], str) or not watch[k] for k in ("name", "cwd", "glob")):
@@ -129,6 +149,8 @@ def validate_watch(watch):
     for key in ("stop_util", "stop_memory"):
         if key in watch:
             validate_limit(key, watch[key])
+    if "priority" in watch:
+        validate_priority(watch["priority"])
 
 
 def validate_argv(value):
@@ -168,21 +190,86 @@ def gpu_lock_path(q, gpu):
     return q / f"gpu-{gpu}.lock"
 
 
-def queue_order(kind, submitted_at):
-    return kind != "train", submitted_at
+def queue_control(attempt):
+    path = attempt / "queue-control.json"
+    return load(path) if path.is_file() else {}
 
 
-def request_order(request):
+def job_class(request):
+    if request["kind"] == "train":
+        return "train_retry" if request.get("retry_of") else "train"
+    if request.get("checkpoint"):
+        return "watch_eval" if request.get("source") == "watch" else "checkpoint_eval"
+    return "eval"
+
+
+def priority_details(request, control, cfg, now_ns):
+    category = job_class(request)
+    explicit = control.get("priority", request.get("priority"))
+    age_ns = max(0, now_ns - request["submitted_ns"])
+    base = cfg["auto_priorities"][category] if explicit is None else explicit
+    aging = cfg["aging_seconds"] if explicit is None else 0
+    bonus = age_ns // (aging * 1_000_000_000) if aging else 0
+    return {"class": category, "priority_mode": "auto" if explicit is None else "manual",
+            "base_priority": base, "effective_priority": min(100, base + bonus),
+            "held": control.get("held", False), "queued_seconds": age_ns // 1_000_000_000}
+
+
+def request_order(request, control=None, cfg=DEFAULTS, now_ns=None):
+    details = priority_details(request, control or {}, cfg, time.time_ns() if now_ns is None else now_ns)
     submitted = request["submitted_ns"]
-    if request["kind"] == "eval":
-        checkpoint = request.get("checkpoint")
-        if checkpoint:
-            try:
-                return True, False, -Path(checkpoint).stat().st_mtime_ns, submitted
-            except OSError:
-                pass
-        return True, True, submitted, submitted
-    return False, bool(request.get("retry_of")), submitted, submitted
+    priority = details["effective_priority"]
+    checkpoint = request.get("checkpoint") if request["kind"] == "eval" else None
+    if checkpoint and not (cfg["aging_seconds"] and priority == 100):
+        try:
+            return -priority, 0, -Path(checkpoint).stat().st_mtime_ns, submitted
+        except OSError:
+            pass
+    return -priority, 1, submitted, submitted
+
+
+def update_queue_entry(q, attempt, changes, cfg):
+    with exclusive(q / "queue-policy.lock") as queue_lock:
+        if queue_lock is None:
+            raise ValueError("Scheduler is selecting jobs. Retry the queue update.")
+        with exclusive(attempt / "running.lock") as attempt_lock:
+            if attempt_lock is None or state(attempt, cfg) != "queued" or (attempt / "cancel").exists():
+                raise ValueError("Queue updates require a queued attempt that has not started or been cancelled")
+            existing = queue_control(attempt)
+            updated = {**existing, **changes}
+            if updated != existing:
+                updated["revision"] = uuid4().hex
+                save(attempt / "queue-control.json", updated)
+                (attempt / "waiting").unlink(missing_ok=True)
+
+
+def queue_entries(q, cfg, *, include_history=False):
+    now = time.time_ns()
+    rows = []
+    for file in requests(q):
+        attempt = file.parent
+        status = state(attempt, cfg)
+        if status != "queued" and not include_history:
+            continue
+        request = load(file)
+        control = queue_control(attempt)
+        details = priority_details(request, control, cfg, now)
+        row = {"attempt": str(attempt), "name": request["name"], "kind": request["kind"],
+               "source": request.get("source", "legacy"), "state": status}
+        if status == "queued":
+            row.update(details)
+            row["reason"] = wait_reason(attempt, details["held"])
+            group = int(details["held"] or row["reason"] == "cancellation_requested")
+        else:
+            group = 2
+        key = (group, *request_order(request, control, cfg, now), str(attempt))
+        rows.append((key, row))
+    position = 0
+    for key, row in sorted(rows, key=lambda entry: entry[0]):
+        if key[0] == 0:
+            position += 1
+            row["position"] = position
+        yield row
 
 
 def gpu_samples(gpu=None):
@@ -324,11 +411,14 @@ def run_command(request, gpu, log, lock, gpu_lock, release_gpu, attempt, cfg):
     return code, reason
 
 
-def worker(attempt, gpu):
+def worker(attempt, gpu, revision=None):
     q = attempt.parent.parent
     cfg = settings(q)
     with exclusive(attempt / "running.lock") as lock, ExitStack() as gpu_locks:
         if lock is None or state(attempt, cfg) != "queued" or (attempt / "cancel").exists():
+            return
+        control = queue_control(attempt)
+        if control.get("held") or (revision is not None and revision != control.get("revision", "")):
             return
         request = load(attempt / "xpflow.json")
         gpu_lock = gpu_locks.enter_context(exclusive(gpu_lock_path(q, gpu)))
@@ -467,6 +557,11 @@ def retry_attempt(attempt, request, *, manual=False):
             new = {**request, "retry_of": str(attempt),
                    "retry_count": 0 if manual else request.get("retry_count", 0) + 1,
                    "submitted_ns": time.time_ns()}
+            priority = queue_control(attempt).get("priority", request.get("priority"))
+            if priority is None:
+                new.pop("priority", None)
+            else:
+                new["priority"] = priority
             save(path / "xpflow.json", new)
     return path
 
@@ -541,16 +636,22 @@ def dispatch(q, free, children, env, can_start, on_start, cfg=DEFAULTS, *, on_wa
             dependency = dependency_state(request)
             if dependency == "blocked":
                 finish(attempt, 1, "dependency_failed", "blocked")
-            elif dependency == "ready":
-                queued.append((attempt, request))
             else:
-                waiting(attempt, "dependency_pending")
+                control = queue_control(attempt)
+                if control.get("held"):
+                    waiting(attempt, "held")
+                elif dependency == "ready":
+                    queued.append((attempt, request, control))
+                else:
+                    waiting(attempt, "dependency_pending")
     for gpu in tuple(free):
         with exclusive(gpu_lock_path(q, gpu)) as lock:
             if lock is None:
                 free.discard(gpu)
     eval_gpus = set(cfg["eval_gpus"])
-    for attempt, request in sorted(queued, key=lambda pair: (*request_order(pair[1]), pair[0])):
+    now_ns = time.time_ns()
+    for attempt, request, control in sorted(
+            queued, key=lambda job: (*request_order(job[1], job[2], cfg, now_ns), str(job[0]))):
         is_eval = request["kind"] == "eval"
         if is_eval and evaluation_count >= cfg["max_evaluations"]:
             waiting(attempt, "evaluation_limit")
@@ -570,7 +671,8 @@ def dispatch(q, free, children, env, can_start, on_start, cfg=DEFAULTS, *, on_wa
             continue
         gpu = min(eligible)
         free.remove(gpu)
-        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_worker", str(attempt), str(gpu)],
+        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_worker",
+                                  str(attempt), str(gpu), control.get("revision", "")],
                                  env=env, start_new_session=True)
         children[attempt] = (child, gpu)
         waiting(attempt, "worker_starting")
@@ -618,15 +720,19 @@ def discover_checkpoints(q, watches):
             after = path.stat()
             if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
                 continue
-            key = json.dumps([watch, str(cwd), digest], sort_keys=True)
+            # Scheduling-only changes must not enqueue previously discovered checkpoints again.
+            identity = {key: value for key, value in watch.items() if key != "priority"}
+            key = json.dumps([identity, str(cwd), digest], sort_keys=True)
             attempt = q / "xpflow" / uuid5(NAMESPACE_URL, key).hex
             if (attempt / "xpflow.json").exists():
                 continue
             attempt.mkdir(parents=True, exist_ok=True, mode=0o700)
             def expand(argv):
                 return [arg.replace("{checkpoint}", str(path)) for arg in argv]
-            options = {"checkpoint": str(path), "checkpoint_sha256": digest}
-            options.update({k: watch[k] for k in ("series", "retain_series_best", "quality_gate", "stop_util", "stop_memory") if k in watch})
+            options = {"checkpoint": str(path), "checkpoint_sha256": digest, "source": "watch"}
+            for field in ("series", "retain_series_best", "quality_gate", "stop_util", "stop_memory", "priority"):
+                if field in watch:
+                    options[field] = watch[field]
             if watch.get("after_gpu"):
                 options["after_gpu"] = expand(watch["after_gpu"])
             enqueue(attempt, watch["name"], "eval", expand(watch["argv"]), cwd, **options)
@@ -638,14 +744,25 @@ def record_wait(attempt, reason):
         put(marker, reason)
 
 
+def wait_reason(attempt, held):
+    if (attempt / "cancel").exists():
+        return "cancellation_requested"
+    if held:
+        return "held"
+    marker = attempt / "waiting"
+    try:
+        return marker.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return "awaiting_scheduler"
+
+
 def explain(attempt, cfg):
     request = load(attempt / "xpflow.json")
     status = state(attempt, cfg)
     row = {"attempt": str(attempt), "state": status}
     if status == "queued":
-        marker = attempt / "waiting"
-        row.update(reason=marker.read_text(encoding="utf-8").strip() if marker.exists() else "awaiting_scheduler",
-                   queued_seconds=max(0, (time.time_ns() - request["submitted_ns"]) // 1_000_000_000))
+        details = priority_details(request, queue_control(attempt), cfg, time.time_ns())
+        row.update(details, reason=wait_reason(attempt, details["held"]))
         if request.get("depends_on"):
             row["depends_on"] = request["depends_on"]
     failure = attempt / "failure"
@@ -684,8 +801,10 @@ def serve(q):
                         if not storage_ready:
                             return "insufficient_disk_space"
                     return True
-                dispatch(q, free, children, os.environ.copy(), can_start,
-                         lambda _, gpu: eligible_since.pop(gpu, None), cfg, on_wait=record_wait)
+                with exclusive(q / "queue-policy.lock") as queue_lock:
+                    if queue_lock is not None:
+                        dispatch(q, free, children, os.environ.copy(), can_start,
+                                 lambda _, gpu: eligible_since.pop(gpu, None), cfg, on_wait=record_wait)
                 if now - retention_at >= 60 and (retention is None or retention.poll() is not None):
                     retention_at = now
                     retention = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_retain", str(q)],
@@ -711,10 +830,21 @@ def main():
     submit.add_argument("--stop-util", default=argparse.SUPPRESS, metavar="PERCENT|off")
     submit.add_argument("--stop-memory", type=int, default=argparse.SUPPRESS, metavar="PERCENT")
     submit.add_argument("--series")
+    submit.add_argument("--priority", type=priority_argument, metavar="0..100|auto")
     submit.add_argument("--retain-series-best", action="store_true")
     submit.add_argument("command", nargs=argparse.REMAINDER)
     for name in ("status", "idle", "serve", "leaderboard"):
         commands.add_parser(name)
+    queue = commands.add_parser("queue", help="List or update queued jobs")
+    queue_actions = queue.add_subparsers(dest="queue_action")
+    listing = queue_actions.add_parser("list")
+    listing.add_argument("--all", action="store_true", help="Include running and finished jobs")
+    update = queue_actions.add_parser("update")
+    update.add_argument("attempt", type=Path)
+    update.add_argument("--priority", type=priority_argument, default=argparse.SUPPRESS, metavar="0..100|auto")
+    hold = update.add_mutually_exclusive_group()
+    hold.add_argument("--hold", dest="held", action="store_true", default=argparse.SUPPRESS)
+    hold.add_argument("--release", dest="held", action="store_false", default=argparse.SUPPRESS)
     for name in ("retry", "cancel", "explain"):
         commands.add_parser(name).add_argument("attempt", type=Path)
     args = parser.parse_args()
@@ -728,6 +858,19 @@ def main():
         elif args.action == "leaderboard":
             for row in ranked(q):
                 print(json.dumps(row, ensure_ascii=False))
+        elif args.action == "queue":
+            if args.queue_action == "update":
+                attempt = args.attempt.resolve()
+                if attempt not in {p.parent.resolve() for p in requests(q)}:
+                    parser.error("Supply an attempt from this queue")
+                fields = {key: vars(args)[key] for key in ("priority", "held") if key in vars(args)}
+                if not fields:
+                    parser.error("Specify --priority, --hold or --release")
+                update_queue_entry(q, attempt, fields, cfg)
+                print(json.dumps(explain(attempt, cfg), ensure_ascii=False))
+            else:
+                for row in queue_entries(q, cfg, include_history=getattr(args, "all", False)):
+                    print(json.dumps(row, ensure_ascii=False))
         elif args.action == "submit":
             command = args.command[1:] if args.command[:1] == ["--"] else args.command
             if not command or not args.cwd.is_absolute() or not args.cwd.is_dir():
@@ -738,7 +881,10 @@ def main():
             dependencies = [dep.resolve() for dep in args.depends_on]
             if not set(dependencies) <= known:
                 parser.error("Dependencies must be existing attempts from this queue")
-            options = {"max_retries": args.max_retries if args.max_retries is not None else cfg["max_retries"]}
+            options = {"max_retries": args.max_retries if args.max_retries is not None else cfg["max_retries"],
+                       "source": "submit"}
+            if args.priority is not None:
+                options["priority"] = args.priority
             if hasattr(args, "stop_util"):
                 options["stop_util"] = validate_limit("stop_util", None if args.stop_util == "off" else int(args.stop_util))
             if hasattr(args, "stop_memory"):
@@ -787,8 +933,10 @@ def main():
                 put(attempt / "cancel", "requested")
                 print(attempt)
         else:
-            entries = [(path, load(path)) for path in requests(q)]
-            for path, request in sorted(entries, key=lambda pair: (*request_order(pair[1]), pair[0])):
+            now = time.time_ns()
+            entries = [(path, load(path), queue_control(path.parent)) for path in requests(q)]
+            for path, request, control in sorted(entries, key=lambda entry: (
+                    *request_order(entry[1], entry[2], cfg, now), str(entry[0]))):
                 attempt = path.parent
                 row = dict(name=request["name"], kind=request["kind"], state=state(attempt, cfg),
                            attempt=str(attempt))
@@ -806,7 +954,7 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["_worker"]:
-        worker(Path(sys.argv[2]), int(sys.argv[3]))
+        worker(Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4] if len(sys.argv) > 4 else None)
     elif sys.argv[1:2] == ["_retain"]:
         root = Path(sys.argv[2])
         with exclusive(root / "retention.lock") as lock:
