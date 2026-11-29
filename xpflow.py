@@ -19,7 +19,11 @@ DEFAULTS = {
     "admit_util": 30, "admit_memory": 60, "admit_seconds": 10, "poll_seconds": 3,
     "stop_util": 78, "stop_memory": 80, "guard_seconds": 2, "observe_seconds": 60,
     "max_retries": 3, "max_evaluations": 8, "eval_gpus": [], "eval_fallback": True,
-    "pause_evaluations": False, "min_free_bytes": 0, "checkpoint_watches": [],
+    "pause_evaluations": False, "min_free_bytes": 0, "checkpoint_watches": [], "series_rankings": {},
+}
+DEFAULT_RANKING = {
+    "sort": [["strict_success", "max"], ["mean_error", "min"]],
+    "retain_best_by": [["mean_error", "min"], ["strict_success", "max"]],
 }
 ACTIVE = {"observing", "running", "postprocessing"}
 TERMINAL = {"complete", "failed", "cancelled", "blocked"}
@@ -51,9 +55,9 @@ def settings(q):
         raise ValueError("config.json must contain only documented settings")
     cfg = {**DEFAULTS, **raw}
     for key in ("admit_util", "admit_memory", "stop_util", "stop_memory"):
-        if type(cfg[key]) is not int or not 1 <= cfg[key] <= 100:
-            raise ValueError(f"{key} must be 1–100")
-    if cfg["admit_util"] > cfg["stop_util"] or cfg["admit_memory"] > cfg["stop_memory"]:
+        validate_limit(key, cfg[key])
+    if ((cfg["stop_util"] is not None and cfg["admit_util"] > cfg["stop_util"])
+            or cfg["admit_memory"] > cfg["stop_memory"]):
         raise ValueError("Admission thresholds must not exceed runtime thresholds")
     for key in ("poll_seconds", "guard_seconds", "max_evaluations"):
         if type(cfg[key]) is not int or cfg[key] <= 0:
@@ -70,12 +74,39 @@ def settings(q):
         raise ValueError("checkpoint_watches must be a list")
     for watch in cfg["checkpoint_watches"]:
         validate_watch(watch)
+    rankings = cfg["series_rankings"]
+    if not isinstance(rankings, dict) or any(not name.strip() for name in rankings):
+        raise ValueError("series_rankings must map nonempty series names to ranking rules")
+    for rule in rankings.values():
+        validate_ranking(rule)
     return cfg
+
+
+def validate_limit(key, value):
+    if key == "stop_util" and value is None:
+        return None
+    if type(value) is not int or not 1 <= value <= 100:
+        raise ValueError(f"{key} must be 1–100" + (" or null" if key == "stop_util" else ""))
+    return value
+
+
+def validate_ranking(rule):
+    if not isinstance(rule, dict) or "sort" not in rule or rule.keys() - {"sort", "retain_best_by"}:
+        raise ValueError("Each ranking requires sort and may specify retain_best_by")
+    for field, order in rule.items():
+        if not isinstance(order, list) or not order:
+            raise ValueError(f"{field} must be a nonempty array of [metric, min|max] pairs")
+        seen = set()
+        for pair in order:
+            if (not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str)
+                    or not pair[0].strip() or pair[0] in seen or pair[1] not in ("min", "max")):
+                raise ValueError(f"{field} requires unique, nonempty metrics with min or max direction")
+            seen.add(pair[0])
 
 
 def validate_watch(watch):
     required = {"name", "cwd", "glob", "argv"}
-    optional = {"after_gpu", "series", "retain_series_best", "quality_gate"}
+    optional = {"after_gpu", "series", "retain_series_best", "quality_gate", "stop_util", "stop_memory"}
     if not isinstance(watch, dict) or not required <= watch.keys() or watch.keys() - required - optional:
         raise ValueError("Each watch needs name, cwd, glob and argv, with optional after_gpu")
     if any(not isinstance(watch[k], str) or not watch[k] for k in ("name", "cwd", "glob")):
@@ -95,6 +126,9 @@ def validate_watch(watch):
         raise ValueError("Watch retention requires a series")
     if "quality_gate" in watch:
         validate_gate(watch["quality_gate"])
+    for key in ("stop_util", "stop_memory"):
+        if key in watch:
+            validate_limit(key, watch[key])
 
 
 def validate_argv(value):
@@ -252,8 +286,10 @@ def run_phase(argv, cwd, env, log, locks, attempt, cfg, gpu):
                     _, util, used, total = gpu_samples(gpu)[0]
                     if not 0 <= util <= 100 or not 0 <= used <= total or total <= 0:
                         raise ValueError("Invalid GPU sample")
-                    reason = "gpu_red_line" if (util >= cfg["stop_util"]
-                                                or used * 100 >= total * cfg["stop_memory"]) else None
+                    stop_util = cfg["stop_util"]
+                    red_line = ((stop_util is not None and util >= stop_util)
+                                or used * 100 >= total * cfg["stop_memory"])
+                    reason = "gpu_red_line" if red_line else None
                 except (OSError, subprocess.SubprocessError, ValueError, IndexError):
                     reason = "gpu_query_failed"
                 if reason:
@@ -277,7 +313,9 @@ def run_phase(argv, cwd, env, log, locks, attempt, cfg, gpu):
 def run_command(request, gpu, log, lock, gpu_lock, release_gpu, attempt, cfg):
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=str(gpu),
                XPFLOW_GPU=str(gpu), XPFLOW_ATTEMPT=str(attempt), XPFLOW_PHASE="gpu")
-    code, reason = run_phase(request["args"], request["cwd"], env, log, (lock, gpu_lock), attempt, cfg, gpu)
+    limits = {key: validate_limit(key, request[key]) for key in ("stop_util", "stop_memory") if key in request}
+    code, reason = run_phase(request["args"], request["cwd"], env, log, (lock, gpu_lock), attempt,
+                             {**cfg, **limits}, gpu)
     if code == 0 and request.get("after_gpu"):
         release_gpu()
         put(attempt / "gpu.released", str(time.time()))
@@ -331,7 +369,7 @@ def read_report(attempt):
 
 
 def finite(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def validate_gate(gate):
@@ -353,7 +391,13 @@ def passes_gate(report, gate):
     return True
 
 
-def ranked(q):
+def metric_order(row, order):
+    metrics = row["metrics"]
+    return tuple(metrics[key] if direction == "min" else -metrics[key] for key, direction in order)
+
+
+def ranked(q, rankings=None):
+    rankings = settings(q)["series_rankings"] if rankings is None else rankings
     rows = []
     for file in requests(q):
         attempt = file.parent
@@ -364,23 +408,40 @@ def ranked(q):
         request = load(file)
         if request["kind"] != "eval" or not request.get("series"):
             continue
+        series = request["series"]
         report = read_report(attempt)
-        if all(finite(report.get(k)) and report[k] >= 0 for k in ("strict_success", "mean_error")):
-            rows.append(dict(attempt=str(attempt), series=request["series"], name=request["name"],
-                             strict_success=report["strict_success"], mean_error=report["mean_error"],
-                             metrics={key: value for key, value in report.items() if finite(value)},
-                             retain_series_best=request.get("retain_series_best", False), state=status))
-    return sorted(rows, key=lambda row: (-row["strict_success"], row["mean_error"], row["attempt"]))
+        order = rankings.get(series, DEFAULT_RANKING)["sort"]
+        if not all(finite(report.get(key)) for key, _ in order):
+            continue
+        if series not in rankings and any(report[key] < 0 for key, _ in order):
+            continue
+        row = dict(attempt=str(attempt), series=series, name=request["name"],
+                   metrics={key: value for key, value in report.items() if finite(value)},
+                   retain_series_best=request.get("retain_series_best", False), state=status)
+        for key, _ in DEFAULT_RANKING["sort"]:
+            if key in row["metrics"]:
+                row[key] = row["metrics"][key]
+        rows.append(row)
+    def ranking_key(row):
+        series = row["series"]
+        return (series in rankings, series if series in rankings else "",
+                metric_order(row, rankings.get(series, DEFAULT_RANKING)["sort"]), row["attempt"])
+    return sorted(rows, key=ranking_key)
 
 
-def retain_artifacts(rows):
+def retain_artifacts(rows, rankings=None):
+    rankings = rankings or {}
     groups = {}
     for row in rows:
         groups.setdefault(row["series"], []).append(row)
-    for group in groups.values():
-        lowest = min(group, key=lambda row: (row["mean_error"], -row["strict_success"], row["attempt"]))
+    for series, group in groups.items():
+        order = rankings.get(series, DEFAULT_RANKING).get("retain_best_by")
+        alternate = None
+        if order:
+            candidates = (row for row in group if all(key in row["metrics"] for key, _ in order))
+            alternate = min(candidates, key=lambda row: (metric_order(row, order), row["attempt"]), default=None)
         for row in group:
-            if row is lowest or row is group[0] or not row["retain_series_best"]:
+            if row is alternate or row is group[0] or not row["retain_series_best"]:
                 continue
             attempt = Path(row["attempt"])
             raw = attempt / "artifacts"
@@ -435,7 +496,11 @@ def reconcile(attempt):
                    "cancelled" if cancelled else None)
 
 
-def dispatch(q, free, children, env, can_start, on_start, cfg=DEFAULTS):
+def dispatch(q, free, children, env, can_start, on_start, cfg=DEFAULTS, *, on_wait=None):
+    def waiting(attempt, reason):
+        if on_wait is not None:
+            on_wait(attempt, reason)
+
     evaluation_count = 0
     queued = []
     for file in requests(q):
@@ -446,6 +511,8 @@ def dispatch(q, free, children, env, can_start, on_start, cfg=DEFAULTS):
             reconcile(attempt)
             status = state(attempt, cfg)
         if status in ACTIVE or (status == "queued" and attempt in children):
+            if status == "queued":
+                waiting(attempt, "worker_starting")
             if status != "postprocessing":
                 gpu = attempt / "gpu"
                 if gpu.is_file():
@@ -460,6 +527,7 @@ def dispatch(q, free, children, env, can_start, on_start, cfg=DEFAULTS):
             continue
         with exclusive(attempt / "running.lock") as lock:
             if lock is None:
+                waiting(attempt, "worker_lock_held")
                 gpu = attempt / "gpu"
                 if gpu.is_file():
                     free.discard(int(gpu.read_text()))
@@ -475,6 +543,8 @@ def dispatch(q, free, children, env, can_start, on_start, cfg=DEFAULTS):
                 finish(attempt, 1, "dependency_failed", "blocked")
             elif dependency == "ready":
                 queued.append((attempt, request))
+            else:
+                waiting(attempt, "dependency_pending")
     for gpu in tuple(free):
         with exclusive(gpu_lock_path(q, gpu)) as lock:
             if lock is None:
@@ -483,8 +553,11 @@ def dispatch(q, free, children, env, can_start, on_start, cfg=DEFAULTS):
     for attempt, request in sorted(queued, key=lambda pair: (*request_order(pair[1]), pair[0])):
         is_eval = request["kind"] == "eval"
         if is_eval and evaluation_count >= cfg["max_evaluations"]:
+            waiting(attempt, "evaluation_limit")
             continue
-        if not can_start(attempt, request):
+        admission = can_start(attempt, request)
+        if admission is not True:
+            waiting(attempt, admission or "admission_paused")
             continue
         if is_eval:
             eligible = free & eval_gpus
@@ -493,12 +566,14 @@ def dispatch(q, free, children, env, can_start, on_start, cfg=DEFAULTS):
         else:
             eligible = free - eval_gpus
         if not eligible:
+            waiting(attempt, "no_gpu_ready_in_pool")
             continue
         gpu = min(eligible)
         free.remove(gpu)
         child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_worker", str(attempt), str(gpu)],
                                  env=env, start_new_session=True)
         children[attempt] = (child, gpu)
+        waiting(attempt, "worker_starting")
         evaluation_count += is_eval
         on_start(request, gpu)
 
@@ -551,10 +626,32 @@ def discover_checkpoints(q, watches):
             def expand(argv):
                 return [arg.replace("{checkpoint}", str(path)) for arg in argv]
             options = {"checkpoint": str(path), "checkpoint_sha256": digest}
-            options.update({k: watch[k] for k in ("series", "retain_series_best", "quality_gate") if k in watch})
+            options.update({k: watch[k] for k in ("series", "retain_series_best", "quality_gate", "stop_util", "stop_memory") if k in watch})
             if watch.get("after_gpu"):
                 options["after_gpu"] = expand(watch["after_gpu"])
             enqueue(attempt, watch["name"], "eval", expand(watch["argv"]), cwd, **options)
+
+
+def record_wait(attempt, reason):
+    marker = attempt / "waiting"
+    if not marker.exists() or marker.read_text(encoding="utf-8").strip() != reason:
+        put(marker, reason)
+
+
+def explain(attempt, cfg):
+    request = load(attempt / "xpflow.json")
+    status = state(attempt, cfg)
+    row = {"attempt": str(attempt), "state": status}
+    if status == "queued":
+        marker = attempt / "waiting"
+        row.update(reason=marker.read_text(encoding="utf-8").strip() if marker.exists() else "awaiting_scheduler",
+                   queued_seconds=max(0, (time.time_ns() - request["submitted_ns"]) // 1_000_000_000))
+        if request.get("depends_on"):
+            row["depends_on"] = request["depends_on"]
+    failure = attempt / "failure"
+    if status in TERMINAL and failure.exists():
+        row["reason"] = failure.read_text(encoding="utf-8").strip()
+    return row
 
 
 def serve(q):
@@ -581,9 +678,14 @@ def serve(q):
                 discover_checkpoints(q, cfg["checkpoint_watches"])
                 storage_ready = shutil.disk_usage(q).free >= cfg["min_free_bytes"]
                 def can_start(attempt, request):
-                    return request["kind"] != "eval" or (storage_ready and not cfg["pause_evaluations"])
+                    if request["kind"] == "eval":
+                        if cfg["pause_evaluations"]:
+                            return "evaluations_paused"
+                        if not storage_ready:
+                            return "insufficient_disk_space"
+                    return True
                 dispatch(q, free, children, os.environ.copy(), can_start,
-                         lambda _, gpu: eligible_since.pop(gpu, None), cfg)
+                         lambda _, gpu: eligible_since.pop(gpu, None), cfg, on_wait=record_wait)
                 if now - retention_at >= 60 and (retention is None or retention.poll() is not None):
                     retention_at = now
                     retention = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_retain", str(q)],
@@ -606,12 +708,14 @@ def main():
     submit.add_argument("--depends-on", action="append", type=Path, default=[])
     submit.add_argument("--max-retries", type=int)
     submit.add_argument("--quality-gate-json")
+    submit.add_argument("--stop-util", default=argparse.SUPPRESS, metavar="PERCENT|off")
+    submit.add_argument("--stop-memory", type=int, default=argparse.SUPPRESS, metavar="PERCENT")
     submit.add_argument("--series")
     submit.add_argument("--retain-series-best", action="store_true")
     submit.add_argument("command", nargs=argparse.REMAINDER)
     for name in ("status", "idle", "serve", "leaderboard"):
         commands.add_parser(name)
-    for name in ("retry", "cancel"):
+    for name in ("retry", "cancel", "explain"):
         commands.add_parser(name).add_argument("attempt", type=Path)
     args = parser.parse_args()
     q = queue_root()
@@ -635,6 +739,10 @@ def main():
             if not set(dependencies) <= known:
                 parser.error("Dependencies must be existing attempts from this queue")
             options = {"max_retries": args.max_retries if args.max_retries is not None else cfg["max_retries"]}
+            if hasattr(args, "stop_util"):
+                options["stop_util"] = validate_limit("stop_util", None if args.stop_util == "off" else int(args.stop_util))
+            if hasattr(args, "stop_memory"):
+                options["stop_memory"] = validate_limit("stop_memory", args.stop_memory)
             if args.quality_gate_json:
                 options["quality_gate"] = validate_gate(json.loads(args.quality_gate_json))
             if args.series:
@@ -662,12 +770,14 @@ def main():
             attempt.mkdir(parents=True, mode=0o700)
             enqueue(attempt, args.name, args.kind, command, args.cwd, **options)
             print(attempt)
-        elif args.action in {"retry", "cancel"}:
+        elif args.action in {"retry", "cancel", "explain"}:
             attempt = args.attempt.resolve()
             if attempt not in {p.parent.resolve() for p in requests(q)}:
                 parser.error("Supply an attempt from this queue")
             status = state(attempt, cfg)
-            if args.action == "retry":
+            if args.action == "explain":
+                print(json.dumps(explain(attempt, cfg), ensure_ascii=False))
+            elif args.action == "retry":
                 if status not in {"failed", "cancelled", "blocked"}:
                     parser.error("Supply a failed, cancelled, or blocked attempt")
                 print(retry_attempt(attempt, load(attempt / "xpflow.json"), manual=True))
@@ -701,6 +811,7 @@ if __name__ == "__main__":
         root = Path(sys.argv[2])
         with exclusive(root / "retention.lock") as lock:
             if lock is not None:
-                retain_artifacts(ranked(root))
+                rankings = settings(root)["series_rankings"]
+                retain_artifacts(ranked(root, rankings), rankings)
     else:
         main()
